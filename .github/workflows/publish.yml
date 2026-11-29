@@ -1,19 +1,28 @@
-name: Publish to Comfy Registry
-
-# 只有 pyproject.toml 变动（也就是版本号）才触发发布，普通代码提交不会重复发布
+name: Publish to Comfy registry
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches:
+      - main
+      - master
     paths:
       - "pyproject.toml"
 
+permissions:
+  issues: write
+
 jobs:
-  publish:
+  publish-node:
+    name: Publish Custom Node to registry
     runs-on: ubuntu-latest
+    if: ${{ github.repository_owner == 'YangShu2103' }}
     steps:
-      # 前端产物由本地构建后随代码一起提交，这里只负责把仓库内容发到 Registry
-      - uses: actions/checkout@v4
-      - uses: Comfy-Org/publish-node-action@main
+      - name: Check out code
+        uses: actions/checkout@v4
         with:
+          submodules: true
+      - name: Publish Custom Node
+        uses: Comfy-Org/publish-node-action@v1
+        with:
+          ## Add your own personal access token to your Github Repository secrets and reference it here.
           personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
