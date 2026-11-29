@@ -494,7 +494,7 @@ const contextMenu = ref({ open: false, x: 0, y: 0, nodeId: "", point: { x: 0, y:
 const renameRequest = ref("");
 const CONTEXT_MENU_WIDTH = 176;
 const CONTEXT_MENU_HEIGHT = 160;
-const CONTEXT_MENU_NODE_HEIGHT = 190;
+const CONTEXT_MENU_NODE_HEIGHT = 224;
 
 // 菜单标题：区分「新建节点」和「操作某个节点」
 const contextMenuHeader = computed(() => {
@@ -538,8 +538,94 @@ const contextMenuItems = computed(() => {
       disabled: count === 0,
       icon: ["M12 3v12", "M7 11l5 5 5-5", "M4 20h16"],
     },
+    {
+      key: "collect",
+      label: "收藏资产",
+      disabled: count === 0,
+      icon: ["M12 4l2.4 5.2 5.6.7-4.1 4 1 5.6L12 16.9 6.1 19.5l1-5.6-4.1-4 5.6-.7L12 4Z"],
+      // 二级菜单：当前画布的收藏分类，点哪个就收藏到哪个（带层级图标，和资产面板的树一致）
+      children: collectFolders.value.map((folder) => ({
+        key: `collect:${folder.path}`,
+        label: folder.name,
+        depth: folder.depth,
+        branch: folder.branch,
+      })),
+    },
   ];
 });
+
+// 右键节点时把当前画布的分类树拉下来，给「收藏资产」的二级菜单用
+const collectFolders = ref([]);
+
+async function loadCollectFolders() {
+  let canvasId = "";
+  try {
+    canvasId = localStorage.getItem("infinite-canvas:last") || "";
+  } catch {
+    canvasId = "";
+  }
+  if (!canvasId) {
+    collectFolders.value = [];
+    return;
+  }
+  try {
+    const response = await fetch(
+      `/infinite_canvas/api/library/property/tree?canvas=${encodeURIComponent(canvasId)}`
+    );
+    const data = await response.json();
+    const flat = [];
+    const walk = (list, depth) =>
+      (list || []).forEach((node) => {
+        flat.push({
+          path: node.path,
+          name: node.name,
+          depth,
+          // 有下级的分类显示展开箭头，叶子显示圆点，和资产面板的树一致
+          branch: (node.children || []).length > 0,
+        });
+        walk(node.children, depth + 1);
+      });
+    walk(data.tree, 0);
+    collectFolders.value = flat;
+  } catch {
+    collectFolders.value = [];
+  }
+}
+
+// 把节点里的素材收藏到指定分类
+async function collectNodeAssets(nodeId, targetPath) {
+  const node = nodes.value.find((item) => item.id === nodeId);
+  const sources = (node?.data?.media || [])
+    .filter((item) => item.ref?.filename)
+    .map((item) => ({
+      type: item.ref.type || "output",
+      subfolder: item.ref.subfolder || "",
+      filename: item.ref.filename,
+    }));
+  if (!sources.length) return;
+  let detail = { path: targetPath };
+  try {
+    const response = await fetch("/infinite_canvas/api/library/property/add", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ canvas: canvasIdOf(), path: targetPath, sources }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.error) detail = { error: data.error || "收藏失败" };
+    else if (data.skipped) detail = { path: targetPath, error: `${data.skipped} 个素材被跳过` };
+  } catch {
+    detail = { error: "收藏失败" };
+  }
+  window.dispatchEvent(new CustomEvent("infinite-canvas:assets-changed", { detail }));
+}
+
+function canvasIdOf() {
+  try {
+    return localStorage.getItem("infinite-canvas:last") || "";
+  } catch {
+    return "";
+  }
+}
 
 // macOS 上 Ctrl + 左键会被当成右键，划线时要把右键菜单压掉
 function onContextMenu(event) {
@@ -564,6 +650,8 @@ function onContextMenu(event) {
   event.preventDefault();
   // 菜单不能超出窗口，靠近边缘时往回收
   const nodeId = wrapper?.dataset.id || "";
+  // 节点菜单要展示「收藏资产」的分类二级菜单，先刷新一次分类树
+  if (nodeId) loadCollectFolders();
   const menuHeight = nodeId ? CONTEXT_MENU_NODE_HEIGHT : CONTEXT_MENU_HEIGHT;
   contextMenu.value = {
     open: true,
@@ -588,6 +676,7 @@ function onContextPick(key) {
     else if (key === "copyNode") duplicateNodeCopy(nodeId);
     else if (key === "deleteNode") deleteNode(nodeId);
     else if (key === "download") downloadNodeAssets(nodeId);
+    else if (key.startsWith("collect:")) collectNodeAssets(nodeId, key.slice(8));
     return;
   }
   if (key === "preprocess") {
@@ -816,6 +905,11 @@ async function onDrop(event) {
     } catch {
       return;
     }
+    // 收藏目录里的素材不在 input/output 下，/view 取不到，先复制一份进 input
+    if (refs.some((ref) => ref.type === "property")) {
+      refs = await propertyToInput(refs);
+      if (!refs.length) return;
+    }
     const items = itemsFromRefs(refs);
     if (!items.length) return;
 
@@ -841,6 +935,32 @@ async function onDrop(event) {
 
   // 一次拖入的多个文件会放进同一个新节点
   await importMedia(event.clientX, event.clientY, files);
+}
+
+// 收藏素材（property 目录）不在 ComfyUI 的 input/output 下，/view 拿不到；
+// 拖到画布时先让后端复制一份到 input，再按普通素材引用
+async function propertyToInput(refs) {
+  const out = [];
+  for (const ref of refs) {
+    if (ref.type !== "property") {
+      out.push(ref);
+      continue;
+    }
+    try {
+      const response = await fetch("/infinite_canvas/api/library/property/use", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ canvas: ref.canvas || "", path: ref.path || "" }),
+      });
+      const data = await response.json();
+      if (response.ok && data.filename) {
+        out.push({ filename: data.filename, subfolder: "", type: "input", name: data.name });
+      }
+    } catch {
+      // 复制失败就跳过这一张，其余照常投放
+    }
+  }
+  return out;
 }
 </script>
 

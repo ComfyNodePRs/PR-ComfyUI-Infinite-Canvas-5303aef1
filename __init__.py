@@ -82,6 +82,191 @@ def _prompts_path():
     return os.path.join(_data_dir(), "prompts.json")
 
 
+# ---------------------------------------------------------------- 资产收藏（property）
+# 手动收藏的画布资产按「property/<画布 id>/<分类>/…」用文件夹管理，
+# 新建画布时自动建两个默认分类，之后可以继续往下创建子分类
+_PROPERTY_DEFAULT_FOLDERS = ("角色", "场景")
+# 默认分类排在前面，其余分类按名称排序
+_PROPERTY_DEFAULT_ORDER = {name: index for index, name in enumerate(_PROPERTY_DEFAULT_FOLDERS)}
+# 删除画布但保留收藏时，把画布名记在收藏目录里，资产面板还能认出这是谁
+_PROPERTY_ORPHAN_MARKER = ".canvas_name"
+# 共享资产目录，所有画布都能看到并往里收藏
+_PROPERTY_SHARED_DIR = "_shared"
+# 默认分类初始化标记：有这个文件就不再补 角色/场景，避免用户改名后被重新创建
+_PROPERTY_INIT_MARKER = ".initialized"
+
+
+def _property_dir():
+    root = os.path.join(_data_dir(), "property")
+    os.makedirs(root, exist_ok=True)
+    return root
+
+
+def _property_canvas_dir(canvas_id):
+    """某个画布的收藏根目录；canvas_id 为空时返回 property 根（「全部画布」视图）"""
+    root = _property_dir()
+    if not canvas_id:
+        return root
+    name = _safe_name(canvas_id)
+    return os.path.join(root, name) if name else root
+
+
+def _ensure_default_folders(root):
+    """默认分类只初始化一次：改名 / 删掉之后不能又被补回来，所以用标记文件记住"""
+    marker = os.path.join(root, _PROPERTY_INIT_MARKER)
+    if os.path.isfile(marker):
+        return
+    # 老目录里已经有东西了（可能是用户自己建/改过名的分类），只记标记，不再塞默认分类
+    if os.path.isdir(root) and os.listdir(root):
+        _write_marker(marker)
+        return
+    os.makedirs(root, exist_ok=True)
+    for name in _PROPERTY_DEFAULT_FOLDERS:
+        os.makedirs(os.path.join(root, name), exist_ok=True)
+    _write_marker(marker)
+
+
+def _write_marker(path):
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("1")
+    except OSError:
+        pass
+
+
+def _ensure_property_canvas(canvas_id):
+    root = _property_canvas_dir(canvas_id)
+    if not canvas_id or not root:
+        return
+    _ensure_default_folders(root)
+
+
+def _property_shared_dir():
+    """共享资产目录：不属于任何画布，所有画布都能看到并往里收藏"""
+    return os.path.join(_property_dir(), _PROPERTY_SHARED_DIR)
+
+
+def _ensure_property_shared():
+    """共享资产目录，同样预置默认分类"""
+    root = _property_shared_dir()
+    _ensure_default_folders(root)
+    return root
+
+
+def _property_path(canvas_id, relative=""):
+    """把相对路径限制在收藏根目录内，空串表示根目录本身"""
+    base = os.path.realpath(_property_canvas_dir(canvas_id))
+    cleaned = str(relative or "").strip().strip("/")
+    if ".." in cleaned.split("/"):
+        return None
+    target = os.path.realpath(os.path.join(base, cleaned))
+    if target != base and not target.startswith(base + os.sep):
+        return None
+    return target
+
+
+def _safe_child_name(name):
+    """分类名：去掉路径分隔符和文件名里的非法字符"""
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", str(name or "").strip())
+    return cleaned.strip(" .")[:60]
+
+
+def _unique_target(folder, filename):
+    """同名文件已存在时加 -1 / -2 后缀，避免互相覆盖"""
+    base, ext = os.path.splitext(filename)
+    target = os.path.join(folder, filename)
+    index = 1
+    while os.path.exists(target):
+        target = os.path.join(folder, f"{base}-{index}{ext}")
+        index += 1
+    return target
+
+
+def _property_tree(base, current=None):
+    current = current or base
+    if not os.path.isdir(current):
+        return []
+    nodes = []
+    for name in sorted(
+        os.listdir(current),
+        key=lambda item: (_PROPERTY_DEFAULT_ORDER.get(item, 99), item.lower()),
+    ):
+        full = os.path.join(current, name)
+        if name.startswith(".") or not os.path.isdir(full):
+            continue
+        # 共享资产单独出一棵树，不混进「全部画布」的画布列表
+        if current == _property_dir() and name == _PROPERTY_SHARED_DIR:
+            continue
+        count = 0
+        for entry in os.scandir(full):
+            if entry.is_file() and _asset_category(entry.name):
+                count += 1
+        # 画布已删除但收藏保留时，目录里留有画布名，显示用 label，并标记成 orphan
+        label = name
+        orphan = False
+        marker = os.path.join(full, _PROPERTY_ORPHAN_MARKER)
+        if os.path.isfile(marker):
+            try:
+                with open(marker, "r", encoding="utf-8") as handle:
+                    label = handle.read().strip() or name
+                orphan = True
+            except OSError:
+                label = name
+        nodes.append(
+            {
+                "name": name,
+                "path": os.path.relpath(full, base).replace(os.sep, "/"),
+                "count": count,
+                "label": label,
+                "orphan": orphan,
+                "children": _property_tree(base, full),
+            }
+        )
+    return nodes
+
+
+def _property_items(canvas_id, relative=""):
+    folder = _property_path(canvas_id, relative)
+    if not folder or not os.path.isdir(folder):
+        return []
+    prefix = str(relative or "").strip("/")
+    items = []
+    for name in os.listdir(folder):
+        category = _asset_category(name)
+        full = os.path.join(folder, name)
+        if not category or not os.path.isfile(full):
+            continue
+        try:
+            stat = os.stat(full)
+        except OSError:
+            continue
+        items.append(
+            {
+                "filename": name,
+                "path": f"{prefix}/{name}" if prefix else name,
+                "canvas": canvas_id,
+                "category": category,
+                "size": stat.st_size,
+                "updated": int(stat.st_mtime),
+            }
+        )
+    items.sort(key=lambda item: item["updated"], reverse=True)
+    return items
+
+
+def _property_source(item):
+    """收藏来源：来自 input/output，或另一个收藏目录里的文件"""
+    if not isinstance(item, dict):
+        return None
+    if str(item.get("type") or "") == "property":
+        return _property_path(str(item.get("canvas") or ""), str(item.get("path") or ""))
+    return _asset_path(
+        str(item.get("type") or "input"),
+        str(item.get("subfolder") or ""),
+        str(item.get("filename") or ""),
+    )
+
+
 # ---------------------------------------------------------------- 数据读写
 
 def _safe_name(name):
@@ -457,6 +642,75 @@ def _prune_thumb_cache():
         pass
     except Exception as exc:
         print(f"[Infinite-Canvas] 缩略图缓存清理失败: {exc}")
+
+
+def _read_bytes(path):
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+async def _thumb_response(request, src_path):
+    """缩略图入口：内部出任何意外都退回原图，保证网格里至少能看到画面"""
+    # aiohttp 只在注册路由时按需导入，这里是模块级函数，得自己拿一份
+    from aiohttp import web
+
+    try:
+        return await _thumb_response_impl(request, src_path)
+    except Exception as exc:
+        print(f"[Infinite-Canvas] 缩略图请求失败 {src_path}: {exc}")
+        if src_path.lower().endswith(_IMAGE_EXTS) and os.path.isfile(src_path):
+            return web.FileResponse(src_path)
+        return web.json_response({"error": "缩略图不可用"}, status=500)
+
+
+async def _thumb_response_impl(request, src_path):
+    """素材缩略图：命中缓存直接返回 webp，没有就按源图生成（input/output 与收藏目录共用）"""
+    from aiohttp import web
+
+    lower = src_path.lower()
+    # 图片直接缩放，视频取一帧当封面；音频没有缩略图
+    if not (lower.endswith(_IMAGE_EXTS) or lower.endswith(_VIDEO_EXTS)):
+        return web.json_response({"error": "该素材不支持缩略图"}, status=404)
+
+    real_path = os.path.realpath(src_path)
+    try:
+        stat = os.stat(real_path)
+    except OSError:
+        return web.json_response({"error": "读取素材失败"}, status=404)
+
+    # 尺寸档位：只接受 320 / 640 / 960 / 1280，避免被拿来做任意尺寸的图片服务
+    try:
+        wanted = int(request.query.get("size", _THUMB_SIZE))
+    except (TypeError, ValueError):
+        wanted = _THUMB_SIZE
+    max_side = min(_THUMB_SIZES, key=lambda s: abs(s - wanted))
+
+    # 用纳秒级 mtime：同名文件被重新生成时，秒级时间戳可能撞车导致拿到旧缩略图
+    cache_file = _thumb_file(real_path, stat.st_mtime_ns, stat.st_size, max_side)
+    if not os.path.isfile(cache_file):
+        try:
+            await asyncio.to_thread(_build_thumb, real_path, cache_file, max_side)
+        except Exception as exc:
+            print(f"[Infinite-Canvas] 生成缩略图失败 {real_path}: {exc}")
+        else:
+            _prune_thumb_cache()
+
+    # 缩略图没生成出来（PIL 不支持的格式 / 视频抽帧失败等）就直接返回原图，
+    # 网格里至少能看到画面，不用退回扩展名占位
+    if not os.path.isfile(cache_file):
+        return web.FileResponse(real_path)
+
+    # 这里不用 FileResponse(path, headers=...)：部分 aiohttp 版本上这个写法会直接 500，
+    # 读出来用 Response 返回最稳（缩略图都很小，读进内存没压力）
+    try:
+        body = await asyncio.to_thread(_read_bytes, cache_file)
+    except OSError:
+        return web.json_response({"error": "读取缩略图失败"}, status=500)
+    return web.Response(
+        body=body,
+        content_type="image/webp",
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
 
 
 def _asset_path(kind, subfolder, filename):
@@ -1987,41 +2241,7 @@ def register_routes(app):
         src_path = _asset_path(kind, subfolder, filename)
         if not src_path:
             return web.json_response({"error": "素材不存在"}, status=404)
-        lower = src_path.lower()
-        # 图片直接缩放，视频取一帧当封面；音频没有缩略图
-        if not (lower.endswith(_IMAGE_EXTS) or lower.endswith(_VIDEO_EXTS)):
-            return web.json_response({"error": "该素材不支持缩略图"}, status=404)
-
-        real_path = os.path.realpath(src_path)
-        try:
-            stat = os.stat(real_path)
-        except OSError:
-            return web.json_response({"error": "读取素材失败"}, status=404)
-
-        # 尺寸档位：只接受 320 / 640 / 960 / 1280，避免被拿来做任意尺寸的图片服务
-        try:
-            wanted = int(request.query.get("size", _THUMB_SIZE))
-        except (TypeError, ValueError):
-            wanted = _THUMB_SIZE
-        max_side = min(_THUMB_SIZES, key=lambda s: abs(s - wanted))
-
-        # 用纳秒级 mtime：同名文件被重新生成时，秒级时间戳可能撞车导致拿到旧缩略图
-        cache_file = _thumb_file(real_path, stat.st_mtime_ns, stat.st_size, max_side)
-        if not os.path.isfile(cache_file):
-            try:
-                await asyncio.to_thread(_build_thumb, real_path, cache_file, max_side)
-            except Exception as exc:
-                print(f"[Infinite-Canvas] 生成缩略图失败 {real_path}: {exc}")
-                return web.json_response({"error": "生成缩略图失败"}, status=500)
-            _prune_thumb_cache()
-
-        return web.FileResponse(
-            cache_file,
-            headers={
-                "Content-Type": "image/webp",
-                "Cache-Control": "public, max-age=31536000, immutable",
-            },
-        )
+        return await _thumb_response(request, src_path)
 
     async def asset_meta(request):
         """素材内嵌的 ComfyUI 工作流（PNG/WebP 里的 workflow / prompt 元数据）"""
@@ -2064,6 +2284,179 @@ def register_routes(app):
                 continue
         return web.json_response({"removed": removed})
 
+    # ------------------------------------------------------------ 资产收藏（property）
+    def _property_scope(request_or_payload, key="canvas"):
+        if isinstance(request_or_payload, dict):
+            return str(request_or_payload.get(key) or "")
+        return str(request_or_payload.query.get(key, "") or "")
+
+    async def property_tree(request):
+        """收藏目录树：shared=1 看共享资产，传 canvas 看当前画布，都不传则是全部画布"""
+        if request.query.get("shared"):
+            base = _ensure_property_shared()
+            return web.json_response({"tree": _property_tree(base)})
+        canvas_id = _property_scope(request)
+        if canvas_id:
+            _ensure_property_canvas(canvas_id)
+        base = _property_canvas_dir(canvas_id)
+        return web.json_response({"tree": _property_tree(base)})
+
+    async def property_assets(request):
+        canvas_id = _property_scope(request)
+        relative = str(request.query.get("path", "") or "")
+        files = _property_items(canvas_id, relative)
+        return web.json_response({"files": files, "total": len(files)})
+
+    async def property_thumb(request):
+        canvas_id = _property_scope(request)
+        path = _property_path(canvas_id, str(request.query.get("path", "") or ""))
+        if not path or not os.path.isfile(path):
+            return web.json_response({"error": "素材不存在"}, status=404)
+        return await _thumb_response(request, path)
+
+    async def property_file(request):
+        canvas_id = _property_scope(request)
+        path = _property_path(canvas_id, str(request.query.get("path", "") or ""))
+        if not path or not os.path.isfile(path):
+            return web.json_response({"error": "素材不存在"}, status=404)
+        return web.FileResponse(path)
+
+    async def property_add(request):
+        """把 input/output 或其它收藏目录里的文件复制进目标分类"""
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "请求体不是合法 JSON"}, status=400)
+        canvas_id = str(payload.get("canvas") or "")
+        relative = str(payload.get("path") or "")
+        folder = _property_path(canvas_id, relative)
+        if not folder:
+            return web.json_response({"error": "分类路径不合法"}, status=400)
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as exc:
+            return web.json_response({"error": f"创建分类失败: {exc}"}, status=500)
+
+        sources = payload.get("sources")
+        if not isinstance(sources, list):
+            sources = [payload.get("source")]
+        skipped = 0
+        for item in sources:
+            src = _property_source(item)
+            if not src or not os.path.isfile(src):
+                skipped += 1
+                continue
+            dest = _unique_target(folder, os.path.basename(src))
+            try:
+                await asyncio.to_thread(shutil.copy2, src, dest)
+            except OSError as exc:
+                print(f"[Infinite-Canvas] 收藏素材失败 {src}: {exc}")
+                skipped += 1
+        return web.json_response(
+            {
+                "files": _property_items(canvas_id, relative),
+                "tree": _property_tree(_property_canvas_dir(canvas_id)),
+                "skipped": skipped,
+            }
+        )
+
+    async def property_folder(request):
+        """新建分类：path 是父分类（空串为根）"""
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "请求体不是合法 JSON"}, status=400)
+        canvas_id = str(payload.get("canvas") or "")
+        parent = _property_path(canvas_id, str(payload.get("path") or ""))
+        name = _safe_child_name(payload.get("name"))
+        if not parent or not name:
+            return web.json_response({"error": "分类名称不能为空"}, status=400)
+        target = os.path.join(parent, name)
+        if os.path.exists(target):
+            return web.json_response({"error": "同名分类已存在"}, status=400)
+        try:
+            os.makedirs(target)
+        except OSError as exc:
+            return web.json_response({"error": f"创建分类失败: {exc}"}, status=500)
+        base = _property_canvas_dir(canvas_id)
+        return web.json_response({"tree": _property_tree(base)})
+
+    async def property_rename(request):
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "请求体不是合法 JSON"}, status=400)
+        canvas_id = str(payload.get("canvas") or "")
+        relative = str(payload.get("path") or "").strip().strip("/")
+        target = _property_path(canvas_id, relative)
+        name = _safe_child_name(payload.get("name"))
+        if not target or not name or target == os.path.realpath(_property_canvas_dir(canvas_id)):
+            return web.json_response({"error": "分类路径不合法"}, status=400)
+        # 不指定画布时，「全部画布」根下的一级目录就是画布本身，改名会丢画布关联
+        if not canvas_id and "/" not in relative:
+            return web.json_response({"error": "画布根目录不能重命名"}, status=400)
+        dest = os.path.join(os.path.dirname(target), name)
+        if os.path.exists(dest) and os.path.realpath(dest) != target:
+            return web.json_response({"error": "同名分类已存在"}, status=400)
+        try:
+            os.rename(target, dest)
+        except OSError as exc:
+            return web.json_response({"error": f"重命名失败: {exc}"}, status=500)
+        base = _property_canvas_dir(canvas_id)
+        return web.json_response({"tree": _property_tree(base)})
+
+    async def property_remove(request):
+        """删除收藏里的文件或分类（分类连内容一起删）"""
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "请求体不是合法 JSON"}, status=400)
+        canvas_id = str(payload.get("canvas") or "")
+        relative = str(payload.get("path") or "")
+        target = _property_path(canvas_id, relative)
+        base = os.path.realpath(_property_canvas_dir(canvas_id))
+        if not target or target == base:
+            return web.json_response({"error": "路径不合法"}, status=400)
+        try:
+            if os.path.isdir(target):
+                await asyncio.to_thread(shutil.rmtree, target)
+            elif os.path.isfile(target):
+                os.remove(target)
+        except OSError as exc:
+            return web.json_response({"error": f"删除失败: {exc}"}, status=500)
+        return web.json_response(
+            {
+                "tree": _property_tree(base),
+                "files": _property_items(canvas_id, os.path.dirname(relative)),
+            }
+        )
+
+    async def property_use(request):
+        """把收藏素材复制到 ComfyUI 的 input 目录，供画布节点引用（/view 只认 input/output）"""
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "请求体不是合法 JSON"}, status=400)
+        canvas_id = str(payload.get("canvas") or "")
+        path = _property_path(canvas_id, str(payload.get("path") or ""))
+        if not path or not os.path.isfile(path):
+            return web.json_response({"error": "素材不存在"}, status=404)
+        folder = _input_dir()
+        try:
+            os.makedirs(folder, exist_ok=True)
+            dest = _unique_target(folder, os.path.basename(path))
+            await asyncio.to_thread(shutil.copy2, path, dest)
+        except OSError as exc:
+            return web.json_response({"error": f"写入 input 失败: {exc}"}, status=500)
+        return web.json_response(
+            {
+                "filename": os.path.basename(dest),
+                "subfolder": "",
+                "type": "input",
+                "name": os.path.basename(path),
+            }
+        )
+
     async def list_prompts(request):
         return web.json_response({"prompts": _load_prompt_library()})
 
@@ -2079,8 +2472,16 @@ def register_routes(app):
         entry_type = _prompt_type(payload.get("type"))
 
         items = _load_prompt_library()
-        # 已收藏过同样的内容就不再重复添加
-        if not any(item["text"] == text for item in items):
+        # 内容已收藏过时覆盖原条目：标题 / 类型 / 收藏时间都以这次提交为准，并移到最前；
+        # 标题留空表示不改名，避免清掉已有的命名
+        existing = next((item for item in items if item["text"] == text), None)
+        if existing is not None:
+            items.remove(existing)
+            existing["name"] = name or existing.get("name", "")
+            existing["type"] = entry_type
+            existing["created"] = int(time.time())
+            items.insert(0, existing)
+        else:
             items.insert(
                 0,
                 {
@@ -2091,7 +2492,7 @@ def register_routes(app):
                     "created": int(time.time()),
                 },
             )
-            _save_prompt_library(items)
+        _save_prompt_library(items)
         return web.json_response({"prompts": items})
 
     async def rename_prompt(request):
@@ -2234,6 +2635,8 @@ def register_routes(app):
             "seq": {"node": 0, "edge": 0},
         }
         _save_canvas(canvas_id, canvas)
+        # 新建画布时顺手建好默认收藏分类（角色 / 场景）
+        _ensure_property_canvas(canvas_id)
         return web.json_response(canvas)
 
     async def get_canvas(request):
@@ -2296,12 +2699,35 @@ def register_routes(app):
             return web.json_response({"error": "请求体不是合法 JSON"}, status=400)
 
         removed = []
+        # keep_assets：删除画布但保留它的收藏目录（默认保留，由前端弹窗勾选决定）
+        keep_assets = bool(payload.get("keep_assets", True))
         for raw_id in payload.get("ids") or []:
             canvas_id = _safe_name(str(raw_id or ""))
             path = _canvas_path(canvas_id)
             if canvas_id and os.path.isfile(path):
+                canvas_name = ""
+                try:
+                    with open(path, "r", encoding="utf-8") as handle:
+                        canvas_name = str(json.load(handle).get("name") or "")
+                except Exception:
+                    canvas_name = ""
                 os.remove(path)
                 removed.append(canvas_id)
+                folder = _property_canvas_dir(canvas_id)
+                if os.path.isdir(folder):
+                    if keep_assets:
+                        # 保留收藏：把画布名写进目录，资产面板里还能认出是哪个画布
+                        try:
+                            with open(
+                                os.path.join(folder, _PROPERTY_ORPHAN_MARKER),
+                                "w",
+                                encoding="utf-8",
+                            ) as handle:
+                                handle.write(canvas_name or canvas_id)
+                        except OSError:
+                            pass
+                    else:
+                        shutil.rmtree(folder, ignore_errors=True)
         return web.json_response({"removed": removed})
 
     async def delete_media(request):
@@ -2684,6 +3110,15 @@ def register_routes(app):
             web.get(f"{API_PREFIX}/library/thumb", asset_thumb),
             web.get(f"{API_PREFIX}/library/meta", asset_meta),
             web.post(f"{API_PREFIX}/library/delete", delete_assets),
+            web.get(f"{API_PREFIX}/library/property/tree", property_tree),
+            web.get(f"{API_PREFIX}/library/property/assets", property_assets),
+            web.get(f"{API_PREFIX}/library/property/thumb", property_thumb),
+            web.get(f"{API_PREFIX}/library/property/file", property_file),
+            web.post(f"{API_PREFIX}/library/property/add", property_add),
+            web.post(f"{API_PREFIX}/library/property/folder", property_folder),
+            web.post(f"{API_PREFIX}/library/property/rename", property_rename),
+            web.post(f"{API_PREFIX}/library/property/remove", property_remove),
+            web.post(f"{API_PREFIX}/library/property/use", property_use),
             web.get(f"{API_PREFIX}/library/prompts", list_prompts),
             web.post(f"{API_PREFIX}/library/prompts", add_prompt),
             web.post(f"{API_PREFIX}/library/prompts/order", reorder_prompts),

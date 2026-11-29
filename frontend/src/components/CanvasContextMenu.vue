@@ -15,36 +15,67 @@
         @mousedown.stop
       >
         <div v-if="header" class="ctx-head" :title="header">{{ header }}</div>
-        <button
+        <div
           v-for="item in items"
           :key="item.key"
-          class="ctx-item"
-          :class="{ 'is-danger': item.danger }"
-          type="button"
-          :disabled="item.disabled"
-          @click="pick(item.key)"
+          class="ctx-row"
+          @mouseenter="onRowEnter(item)"
+          @mouseleave="onRowLeave(item)"
         >
-          <svg v-if="item.icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
-            <path
-              v-for="(d, k) in item.icon"
-              :key="k"
-              :d="d"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-          <span>{{ item.label }}</span>
-        </button>
+          <button
+            class="ctx-item"
+            :class="{ 'is-danger': item.danger, 'has-sub': hasSub(item) }"
+            type="button"
+            :disabled="item.disabled"
+            @click="onItemClick(item)"
+          >
+            <svg v-if="item.icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+              <path
+                v-for="(d, k) in item.icon"
+                :key="k"
+                :d="d"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="ctx-label">{{ item.label }}</span>
+            <span v-if="hasSub(item)" class="ctx-arrow">›</span>
+          </button>
+
+          <!-- 二级菜单：父项本身不触发操作，点里面的分类才执行 -->
+          <div
+            v-if="hasSub(item) && openKey === item.key"
+            class="ctx-sub"
+            :class="{ 'is-flip': flipSub }"
+            @wheel.stop
+          >
+            <template v-if="item.children.length">
+              <button
+                v-for="child in item.children"
+                :key="child.key"
+                class="ctx-sub-item"
+                type="button"
+                :style="{ paddingLeft: `${6 + (child.depth || 0) * 12}px` }"
+                @click="pick(child.key)"
+              >
+                <!-- 层级图标：有下级显示展开箭头，叶子显示圆点，和资产面板的树一致 -->
+                <span class="ctx-sub-icon">{{ child.branch ? "▾" : "·" }}</span>
+                <span class="ctx-sub-label">{{ child.label }}</span>
+              </button>
+            </template>
+            <p v-else class="ctx-sub-empty">还没有分类</p>
+          </div>
+        </div>
       </div>
     </div>
   </Teleport>
 </template>
 
 <script setup>
-import { onBeforeUnmount, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -65,6 +96,33 @@ function pick(key) {
   emit("close");
 }
 
+// 带 children 的菜单项只做二级菜单的入口，点了不执行操作
+const openKey = ref("");
+
+function hasSub(item) {
+  return Array.isArray(item.children);
+}
+
+function onRowEnter(item) {
+  if (!hasSub(item) || item.disabled) return;
+  openKey.value = item.key;
+}
+
+function onRowLeave(item) {
+  if (openKey.value === item.key) openKey.value = "";
+}
+
+function onItemClick(item) {
+  if (hasSub(item)) {
+    openKey.value = item.disabled ? "" : item.key;
+    return;
+  }
+  pick(item.key);
+}
+
+// 菜单贴着窗口右边时，二级菜单翻到左侧展开
+const flipSub = computed(() => props.x + 340 > window.innerWidth);
+
 function onKeyDown(event) {
   if (event.key === "Escape") close();
 }
@@ -73,6 +131,7 @@ function onKeyDown(event) {
 watch(
   () => props.open,
   (open) => {
+    openKey.value = "";
     if (open) window.addEventListener("keydown", onKeyDown, true);
     else window.removeEventListener("keydown", onKeyDown, true);
   }
@@ -124,6 +183,91 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeyDown, true));
   font-size: 13px;
   text-align: left;
   cursor: pointer;
+}
+
+/* 有二级菜单的项：只负责展开，不再是可点击的操作 */
+.ctx-item.has-sub {
+  cursor: default;
+}
+
+.ctx-label {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-arrow {
+  flex: 0 0 auto;
+  color: var(--c-muted);
+  font-size: 14px;
+  line-height: 1;
+}
+
+.ctx-row {
+  position: relative;
+}
+
+.ctx-sub {
+  position: absolute;
+  left: 100%;
+  top: -6px;
+  z-index: 1;
+  min-width: 136px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--c-line);
+  border-radius: 10px;
+  background: var(--c-panel);
+  box-shadow: 0 10px 30px var(--c-shadow);
+  backdrop-filter: blur(10px);
+}
+
+.ctx-sub.is-flip {
+  left: auto;
+  right: 100%;
+}
+
+.ctx-sub-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--c-text);
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ctx-sub-icon {
+  flex: 0 0 10px;
+  width: 10px;
+  color: var(--c-muted);
+  font-size: 9px;
+  line-height: 1;
+}
+
+.ctx-sub-label {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ctx-sub-item:hover {
+  background: var(--c-hover);
+}
+
+.ctx-sub-empty {
+  margin: 4px 8px;
+  color: var(--c-muted);
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .ctx-item svg {

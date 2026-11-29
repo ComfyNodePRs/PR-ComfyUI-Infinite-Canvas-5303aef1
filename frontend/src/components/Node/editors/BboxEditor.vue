@@ -5,7 +5,7 @@
     tabindex="0"
     @keydown.stop="onKeyDown"
   >
-    <div class="bbox-head">
+    <div v-if="!hideHead" class="bbox-head">
       <span class="bbox-size">{{ width }} × {{ height }}</span>
       <span class="bbox-count">{{ boxes.length }} 个框</span>
       <span class="bbox-hint">拖动创建；选中后可移动、八向缩放，Delete 删除</span>
@@ -121,6 +121,8 @@ const props = defineProps({
   width: { type: Number, default: 1024 },
   height: { type: Number, default: 1024 },
   backgroundUrl: { type: String, default: "" },
+  // 标题行由外层渲染时（尺寸 / 数量 / 操作提示已并入标题那一行）隐藏内部的信息行
+  hideHead: { type: Boolean, default: false },
 });
 
 const emit = defineEmits(["update"]);

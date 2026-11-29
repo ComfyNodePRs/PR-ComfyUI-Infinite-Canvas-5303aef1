@@ -63,7 +63,7 @@
       <section
         v-if="panel"
         class="library-panel"
-        :class="{ 'is-dragging': !!dragId }"
+        :class="{ 'is-dragging': !!dragId, 'is-wide': panel === 'asset' }"
         @wheel.stop
         @mousedown.stop
       >
@@ -211,7 +211,7 @@
           </footer>
         </template>
 
-        <!-- 资产库 -->
+        <!-- 资产库：上方收藏管理（分类树 + 收藏素材），下方最近产出 -->
         <template v-else-if="panel === 'asset'">
           <header class="lib-head">
             <div class="lib-head-main">
@@ -236,83 +236,226 @@
               </button>
               <span class="lib-title">资产库</span>
             </div>
-            <span class="lib-count" v-if="total">{{ assets.length }} / {{ total }}</span>
+            <!-- 上方范围：当前画布的收藏 / 所有画布的收藏 -->
             <div class="lib-switch">
               <button
                 type="button"
-                :class="{ 'is-active': kind === 'input' }"
-                @click="setKind('input')"
+                :class="{ 'is-active': scope === 'current' }"
+                @click="setScope('current')"
               >
-                input
+                当前画布
               </button>
-              <button
-                type="button"
-                :class="{ 'is-active': kind === 'output' }"
-                @click="setKind('output')"
-              >
-                output
+              <button type="button" :class="{ 'is-active': scope === 'all' }" @click="setScope('all')">
+                全部画布
               </button>
             </div>
           </header>
 
-          <div class="lib-cats">
-            <button
-              v-for="cat in CATEGORIES"
-              :key="cat.value"
-              type="button"
-              class="lib-cat"
-              :class="{ 'is-active': category === cat.value }"
-              @click="setCategory(cat.value)"
-            >
-              {{ cat.label }}
-            </button>
-          </div>
-
-          <div
-            ref="gridEl"
-            class="asset-grid"
-            @scroll="onGridScroll"
-            @wheel="closePreview"
-          >
-            <div
-              v-for="(file, index) in assets"
-              :key="assetKey(file)"
-              class="asset-cell"
-              :class="{ 'is-selected': selectedKeys.has(assetKey(file)) }"
-              :data-key="assetKey(file)"
-              draggable="true"
-              :title="file.filename"
-              @click="onAssetClick($event, file, index)"
-              @dragstart="onAssetDragStart($event, file)"
-              @mouseenter="openPreview($event, file)"
-              @mouseleave="closePreview"
-            >
-              <!-- 视频也用后端抽帧的缩略图，不再只显示扩展名 -->
-              <img
-                v-if="showThumb(file)"
-                :src="thumbUrl(file)"
-                loading="lazy"
-                decoding="async"
-                alt=""
-                @error="markThumbFailed(file)"
-              />
-              <span v-else class="asset-ext">{{ extOf(file.filename) }}</span>
-              <span v-if="file.category === 'video'" class="asset-badge">▶</span>
-              <span v-else-if="file.category === 'audio'" class="asset-badge is-audio">♪</span>
-              <span class="asset-name">{{ file.filename }}</span>
+          <!-- 上：收藏管理 -->
+          <section class="manage-box">
+            <div class="manage-head">
+              <span class="manage-title">收藏资产</span>
+              <span class="manage-hint">{{ activeLabel || "未选择分类" }}</span>
+              <button
+                class="manage-btn"
+                type="button"
+                title="在选中的分类下新建子分类"
+                @click="createFolder(null)"
+              >
+                ＋ 分类
+              </button>
             </div>
-            <p v-if="loadingMore" class="lib-more">加载中…</p>
-            <p v-else-if="assets.length && !hasMore" class="lib-more">
-              已加载全部 {{ total }} 个
-            </p>
-            <p v-if="!assets.length" class="lib-empty">
-              {{ loading ? "加载中…" : "这个目录里还没有素材" }}
-            </p>
-          </div>
+            <div class="manage-body">
+              <aside class="manage-tree" @wheel.stop>
+                <div
+                  v-for="row in flatTree"
+                  :key="row.path"
+                  class="tree-row"
+                  :class="{
+                    'is-active': activePath === row.path,
+                    'is-drop': !!row.path && dropPath === row.path,
+                  }"
+                  :style="{ paddingLeft: `${4 + row.depth * 12}px` }"
+                  @click="selectFolder(row)"
+                  @dragover.prevent="onFolderDragOver(row)"
+                  @dragleave="onFolderDragLeave(row)"
+                  @drop.prevent.stop="onFolderDrop($event, row)"
+                >
+                  <button
+                    class="tree-caret"
+                    type="button"
+                    :disabled="!row.children.length || row.root"
+                    @click.stop="toggleFolder(row)"
+                  >
+                    {{ row.children.length ? (row.root || expanded.has(row.path) ? "▾" : "▸") : "·" }}
+                  </button>
+                  <span class="tree-name" :title="row.path">{{ row.label }}</span>
+                  <span v-if="row.orphan" class="tree-orphan">已删除</span>
+                  <span class="tree-count">{{ row.count }}</span>
+                  <span class="tree-tools">
+                    <button type="button" title="新建子分类" @click.stop="createFolder(row)">＋</button>
+                    <template v-if="!row.root">
+                      <button type="button" title="重命名分类" @click.stop="renameFolder(row)">✎</button>
+                      <button type="button" title="删除分类" @click.stop="removeFolder(row)">×</button>
+                    </template>
+                  </span>
+                </div>
+                <p v-if="!flatTree.length" class="tree-empty">
+                  {{
+                    scope === "current"
+                      ? currentCanvasId
+                        ? "还没有收藏分类"
+                        : "先打开一个画布"
+                      : "还没有收藏"
+                  }}
+                </p>
+              </aside>
+              <div
+                class="manage-grid"
+                :class="{ 'is-drop': dropPath === GRID_DROP }"
+                @wheel="closePreview"
+                @dragover.prevent="onGridDragOver"
+                @dragleave="onGridDragLeave"
+                @drop.prevent.stop="onGridDrop"
+              >
+                <div
+                  v-for="file in propAssets"
+                  :key="assetKey(file)"
+                  class="asset-cell"
+                  :data-key="assetKey(file)"
+                  draggable="true"
+                  :title="file.filename"
+                  @dragstart="onPropertyDragStart($event, file)"
+                  @contextmenu.prevent="openFileMenu($event, file)"
+                  @mouseenter="openPreview($event, file)"
+                  @mouseleave="closePreview"
+                >
+                  <img
+                    v-if="showThumb(file)"
+                    :src="thumbUrl(file)"
+                    loading="lazy"
+                    decoding="async"
+                    alt=""
+                    @error="markThumbFailed(file)"
+                  />
+                  <span v-else class="asset-ext">{{ extOf(file.filename) }}</span>
+                  <span v-if="file.category === 'video'" class="asset-badge">▶</span>
+                  <span v-else-if="file.category === 'audio'" class="asset-badge is-audio">♪</span>
+                  <span class="asset-name">{{ file.filename }}</span>
+                  <button class="asset-del" type="button" title="删除" @click.stop="removePropertyFile(file)">
+                    ×
+                  </button>
+                </div>
+                <p v-if="!propAssets.length" class="lib-empty">
+                  {{
+                    propLoading
+                      ? "加载中…"
+                      : flatTree.length
+                        ? "这个分类下还没有收藏的素材"
+                        : "先打开一个画布"
+                  }}
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <!-- 下：最近产出（output 目录，只取最新 10 条） -->
+          <section class="recent-box">
+            <div class="manage-head">
+              <span class="manage-title">最新素材</span>
+              <span v-if="total" class="manage-hint">{{ assets.length }} / {{ total }}</span>
+              <div class="lib-switch">
+                <button type="button" :class="{ 'is-active': kind === 'input' }" @click="setKind('input')">
+                  input
+                </button>
+                <button type="button" :class="{ 'is-active': kind === 'output' }" @click="setKind('output')">
+                  output
+                </button>
+              </div>
+              <button class="manage-btn" type="button" @click="openAllAssets">查看全部</button>
+            </div>
+
+            <div class="lib-cats">
+              <button
+                v-for="cat in CATEGORIES"
+                :key="cat.value"
+                type="button"
+                class="lib-cat"
+                :class="{ 'is-active': category === cat.value }"
+                @click="setCategory(cat.value)"
+              >
+                {{ cat.label }}
+              </button>
+            </div>
+
+            <div
+              ref="gridEl"
+              class="asset-grid is-recent"
+              @scroll="onGridScroll"
+              @wheel="closePreview"
+            >
+              <div
+                v-for="(file, index) in assets"
+                :key="assetKey(file)"
+                class="asset-cell"
+                :class="{ 'is-selected': selectedKeys.has(assetKey(file)) }"
+                :data-key="assetKey(file)"
+                draggable="true"
+                :title="file.filename"
+                @click="onAssetClick($event, file, index)"
+                @dragstart="onAssetDragStart($event, file)"
+                @contextmenu.prevent="collectRecent(file)"
+                @mouseenter="openPreview($event, file)"
+                @mouseleave="closePreview"
+              >
+                <img
+                  v-if="showThumb(file)"
+                  :src="thumbUrl(file)"
+                  loading="lazy"
+                  decoding="async"
+                  alt=""
+                  @error="markThumbFailed(file)"
+                />
+                <span v-else class="asset-ext">{{ extOf(file.filename) }}</span>
+                <span v-if="file.category === 'video'" class="asset-badge">▶</span>
+                <span v-else-if="file.category === 'audio'" class="asset-badge is-audio">♪</span>
+                <span class="asset-name">{{ file.filename }}</span>
+              </div>
+              <p v-if="loadingMore" class="lib-more">加载中…</p>
+              <p v-else-if="assets.length && !hasMore" class="lib-more">
+                已加载全部 {{ total }} 个
+              </p>
+              <p v-if="!assets.length" class="lib-empty">
+                {{ loading ? "加载中…" : "这个目录里还没有素材" }}
+              </p>
+            </div>
+          </section>
 
           <footer class="lib-foot">
-            Ctrl/⌘ 点选、Shift 连选多张后可一起拖拽；拖到空白处新建节点，拖到节点上添加素材
+            {{ propTip || "把下方素材拖到左边分类即可收藏；从收藏拖到画布上可直接使用" }}
           </footer>
+
+          <!-- 收藏素材的右键菜单：重命名 / 删除 -->
+          <Teleport to="body">
+            <div
+              v-if="fileMenu"
+              class="file-menu-mask"
+              @pointerdown.self="fileMenu = null"
+              @contextmenu.prevent="fileMenu = null"
+              @wheel.passive="fileMenu = null"
+            >
+              <div class="file-menu" :style="{ left: `${fileMenu.x}px`, top: `${fileMenu.y}px` }">
+                <button type="button" @click="renamePropertyFile(fileMenu.file)">重命名</button>
+                <button
+                  type="button"
+                  class="is-danger"
+                  @click="removePropertyFile(fileMenu.file)"
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+          </Teleport>
         </template>
 
         <!-- 任务队列日志 -->
@@ -473,6 +616,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { FILE_ASSET_DRAG_TYPE, PROMPT_DRAG_TYPE, useLibrary } from "../composables/useLibrary.js";
+import { openDialog } from "../stores/dialogs.js";
 
 const { panel, targetCount, toggle, close, insertPrompt, captureActive } = useLibrary();
 
@@ -485,11 +629,46 @@ watch(pinned, (value) => {
 
 function onDocPointerDown(event) {
   if (!panel.value || pinned.value) return;
-  if (event.target instanceof Element && event.target.closest(".library-dock")) return;
+  // 右键菜单是 Teleport 到 body 的，点它不算点到面板外面
+  if (event.target instanceof Element && event.target.closest(".library-dock, .file-menu-mask")) {
+    return;
+  }
   close();
 }
 
-onMounted(() => document.addEventListener("pointerdown", onDocPointerDown, true));
+// 画布节点右键「收藏资产」写入后由 App 派发：面板开着就刷新树和素材
+function onAssetsChanged(event) {
+  const detail = event.detail || {};
+  if (detail.error) flashPropTip(detail.error);
+  else flashPropTip(`已收藏到 ${String(detail.path || "").split("/").pop() || "分类"}`);
+  if (panel.value !== "asset") return;
+  currentCanvasId.value = readCanvasId();
+  loadPropertyTree();
+}
+
+onMounted(() => {
+  document.addEventListener("pointerdown", onDocPointerDown, true);
+  window.addEventListener("infinite-canvas:assets-changed", onAssetsChanged);
+  window.addEventListener("infinite-canvas:canvas-switched", onCanvasSwitched);
+  window.addEventListener("infinite-canvas:canvases-changed", onCanvasesChanged);
+});
+
+// 切换 / 新建画布：面板常驻时也得跟着换成新画布的分类和收藏
+function onCanvasSwitched() {
+  resetTreeState();
+  currentCanvasId.value = readCanvasId();
+  loadCanvasTitles();
+  if (panel.value === "asset") loadPropertyTree();
+}
+
+// 画布列表变了（新建 / 改名 / 删除）：树根上的画布名要跟着刷新
+function onCanvasesChanged() {
+  loadCanvasTitles();
+  if (panel.value !== "asset") return;
+  // 删掉的是当前画布时，退回第一个
+  currentCanvasId.value = readCanvasId();
+  loadPropertyTree();
+}
 
 const footerHint = computed(() => {
   if (!targetCount.value) return "未选中节点时，双击条目会复制到剪贴板";
@@ -513,7 +692,9 @@ async function onPromptClick(item) {
 
 onBeforeUnmount(() => {
   document.removeEventListener("pointerdown", onDocPointerDown, true);
+  window.removeEventListener("infinite-canvas:assets-changed", onAssetsChanged);
   clearTimeout(copyTimer);
+  clearTimeout(propTipTimer);
   stopHistoryTimer();
   closeHistorySocket();
 });
@@ -690,7 +871,8 @@ async function changePromptType(item, type) {
   }
 }
 
-const kind = ref("input");
+// 下方默认看 output（产出），可以切到 input
+const kind = ref("output");
 // 二级分类：全部 / 图片 / 音频 / 视频
 const CATEGORIES = [
   { value: "all", label: "全部" },
@@ -699,7 +881,7 @@ const CATEGORIES = [
   { value: "audio", label: "音频" },
 ];
 const category = ref("all");
-// 资产库一次只拉一页，滚动到底再拉下一页；缩略图由后端按需生成
+// 下方「最新素材」一次拉一页，滚到底自动加载下一页
 const PAGE_LIMIT = 60;
 const assets = ref([]);
 const total = ref(0);
@@ -708,6 +890,516 @@ const loadingMore = ref(false);
 const exhausted = ref(false);
 const gridEl = ref(null);
 const hasMore = computed(() => !exhausted.value && assets.value.length < total.value);
+
+function openAllAssets() {
+  closePreview();
+  openDialog("assets");
+}
+
+// ---------------------------------------------------------------- 收藏资产（property）
+// 收藏按「property/<画布 id>/<分类>/…」用文件夹管理，分类树由后端返回
+const LAST_CANVAS_KEY = "infinite-canvas:last";
+// current = 只看当前画布收藏，all = 所有画布（树根就是 property 目录）
+const scope = ref("current");
+const currentCanvasId = ref("");
+const propTree = ref([]);
+const expanded = ref(new Set());
+const activePath = ref("");
+const propAssets = ref([]);
+const propLoading = ref(false);
+// 拖拽悬停中的分类，仅用于高亮
+const dropPath = ref("");
+const propTip = ref("");
+let propTipTimer = 0;
+
+function flashPropTip(text) {
+  propTip.value = text;
+  clearTimeout(propTipTimer);
+  propTipTimer = setTimeout(() => {
+    propTip.value = "";
+  }, 2200);
+}
+
+function readCanvasId() {
+  try {
+    return localStorage.getItem(LAST_CANVAS_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+// 当前视野的根目录对应的 canvas 参数：全部画布时传空串
+function scopeCanvas() {
+  return scope.value === "current" ? currentCanvasId.value : "";
+}
+
+// 共享资产：不属于任何画布，所有画布的树里都能看到、都能往里拖素材
+const sharedTree = ref([]);
+
+function sharedRootNode() {
+  return {
+    name: "_shared",
+    label: "共享资产",
+    count: sharedTree.value.reduce((sum, node) => sum + (node.count || 0), 0),
+    children: sharedTree.value,
+    shared: true,
+  };
+}
+
+// 把一棵收藏树拍平；ctxCanvas 决定增删改落到哪个目录，base 是这棵树在 property 里的前缀
+function flattenRows(nodes, depth, ctxCanvas, base, labelPath, out) {
+  for (const node of nodes || []) {
+    const real = base ? `${base}/${node.path}` : node.path;
+    const label = node.label || node.name;
+    const nextLabel = labelPath ? `${labelPath} / ${label}` : label;
+    out.push({
+      ...node,
+      label,
+      depth,
+      path: real,
+      ctx: { canvas: ctxCanvas, path: real },
+      labelPath: nextLabel,
+    });
+    if (expanded.value.has(real)) {
+      flattenRows(node.children, depth + 1, ctxCanvas, base, nextLabel, out);
+    }
+  }
+}
+
+const canvasRootName = computed(
+  () => canvasTitles.value[currentCanvasId.value] || currentCanvasId.value
+);
+
+// 树根：当前画布时是「画布自己的目录 + 共享资产」，全部画布时是「共享资产 + 各画布」
+const flatTree = computed(() => {
+  const out = [];
+  const addRoot = (node, ctxCanvas, ctxPath) => {
+    out.push({
+      ...node,
+      label: node.label || node.name,
+      depth: 0,
+      root: true,
+      path: ctxPath,
+      ctx: { canvas: ctxCanvas, path: ctxPath },
+      labelPath: node.label || node.name,
+    });
+  };
+  const addSharedRows = () => {
+    addRoot(sharedRootNode(), "", "_shared");
+    flattenRows(sharedTree.value, 1, "", "_shared", "共享资产", out);
+  };
+
+  if (scope.value === "current") {
+    if (!currentCanvasId.value) return [];
+    addSharedRows();
+    addRoot(
+      {
+        name: canvasRootName.value,
+        label: canvasRootName.value,
+        count: propTree.value.reduce((sum, node) => sum + (node.count || 0), 0),
+        children: propTree.value,
+      },
+      currentCanvasId.value,
+      ""
+    );
+    flattenRows(propTree.value, 1, currentCanvasId.value, "", canvasRootName.value, out);
+    return out;
+  }
+
+  addSharedRows();
+  for (const node of propTree.value) {
+    const label = canvasTitles.value[node.name] || node.label || node.name;
+    addRoot({ ...node, label }, "", node.path);
+    flattenRows(node.children, 1, "", "", label, out);
+  }
+  return out;
+});
+
+// 画布 id → 画布名：「全部画布」时树根是各画布 id，换成名字更好认
+const canvasTitles = ref({});
+
+async function loadCanvasTitles() {
+  try {
+    const response = await fetch("/infinite_canvas/api/canvases");
+    const data = await response.json();
+    const map = {};
+    for (const canvas of data.canvases || []) {
+      if (canvas?.id) map[canvas.id] = canvas.name || canvas.id;
+    }
+    canvasTitles.value = map;
+  } catch {
+    canvasTitles.value = {};
+  }
+}
+
+// 选中的分类：activePath 用于树高亮，activeCtx 是真实目录，activeLabel 是面包屑
+const activeCtx = ref({ canvas: "", path: "" });
+const activeLabel = ref("");
+
+function collectPaths(nodes, base, out) {
+  for (const node of nodes || []) {
+    out.add(base ? `${base}/${node.path}` : node.path);
+    collectPaths(node.children, base, out);
+  }
+  return out;
+}
+
+// 每个视野第一次拿到树时展开根目录，之后保留用户的展开/收起状态
+let treeInitialized = false;
+// 用户是否手动点过分类：点过就一直尊重他的选择，没点过就默认选中第一个
+let pathChosen = false;
+
+async function fetchTree(query) {
+  try {
+    const response = await fetch(`/infinite_canvas/api/library/property/tree${query}`);
+    const data = await response.json();
+    return data.tree || [];
+  } catch {
+    return [];
+  }
+}
+
+async function loadPropertyTree() {
+  if (scope.value === "current" && !currentCanvasId.value) {
+    propTree.value = [];
+    sharedTree.value = [];
+    propAssets.value = [];
+    return;
+  }
+  if (!Object.keys(canvasTitles.value).length) loadCanvasTitles();
+  const canvas = scopeCanvas();
+  const query = canvas ? `?canvas=${encodeURIComponent(canvas)}` : "";
+  const [own, shared] = await Promise.all([fetchTree(query), fetchTree("?shared=1")]);
+  propTree.value = own;
+  sharedTree.value = shared;
+
+  // 展开状态按「真实路径」记，树变了要清掉已经不存在的路径
+  const paths = collectPaths(own, "", new Set());
+  collectPaths(shared, "_shared", paths);
+  expanded.value = new Set([...expanded.value].filter((path) => paths.has(path)));
+  if (!treeInitialized) {
+    const first = new Set(own.map((node) => node.path));
+    for (const node of shared) first.add(`_shared/${node.path}`);
+    expanded.value = first;
+    treeInitialized = true;
+  }
+
+  // 选中的分类没了就回退到第一个可选分类，根节点本身也可以选
+  if (!pathChosen || (!paths.has(activePath.value) && activePath.value !== "")) {
+    selectFirstFolder();
+  } else if (activePath.value === "" && scope.value === "all") {
+    selectFirstFolder();
+  }
+  await loadPropertyAssets();
+}
+
+// 默认选中第一个非根分类（没有就选中第一个根节点）
+function selectFirstFolder() {
+  pathChosen = false;
+  const first = flatTree.value.find((row) => !row.root) || flatTree.value[0];
+  if (!first) {
+    activePath.value = "";
+    activeCtx.value = { canvas: "", path: "" };
+    activeLabel.value = "";
+    return;
+  }
+  activePath.value = first.path;
+  activeCtx.value = { ...first.ctx };
+  activeLabel.value = first.labelPath;
+}
+
+async function loadPropertyAssets() {
+  const ctx = { ...activeCtx.value };
+  const current = scope.value === "current";
+  if (current && !currentCanvasId.value) {
+    propAssets.value = [];
+    return;
+  }
+  if (!ctx.canvas && !ctx.path) {
+    propAssets.value = [];
+    return;
+  }
+  propLoading.value = true;
+  try {
+    const params = new URLSearchParams({ canvas: ctx.canvas, path: ctx.path });
+    const response = await fetch(`/infinite_canvas/api/library/property/assets?${params}`);
+    const data = await response.json();
+    // 期间切了分类，这次结果作废
+    if (activeCtx.value.path !== ctx.path || activeCtx.value.canvas !== ctx.canvas) return;
+    // 后端返回的 path 就是以 ctx 根目录为基准的相对路径，直接拿来用
+    propAssets.value = (data.files || []).map((file) => ({
+      ...file,
+      property: true,
+      canvas: ctx.canvas,
+      refPath: file.path,
+    }));
+  } catch {
+    propAssets.value = [];
+  } finally {
+    propLoading.value = false;
+  }
+}
+
+function setScope(next) {
+  if (scope.value === next) return;
+  scope.value = next;
+  resetTreeState();
+  if (next === "current") currentCanvasId.value = readCanvasId();
+  else loadCanvasTitles();
+  loadPropertyTree();
+}
+
+// 换画布 / 换视野时清掉选择与展开状态，重新从默认分类开始
+function resetTreeState() {
+  activePath.value = "";
+  activeCtx.value = { canvas: "", path: "" };
+  activeLabel.value = "";
+  expanded.value = new Set();
+  treeInitialized = false;
+  pathChosen = false;
+}
+
+function selectFolder(row) {
+  pathChosen = true;
+  activePath.value = row.path;
+  activeCtx.value = { ...row.ctx };
+  activeLabel.value = row.labelPath;
+  loadPropertyAssets();
+  // 点有下级的分类顺手展开，收起交给左侧小箭头
+  if (row.children?.length && !expanded.value.has(row.path)) toggleFolder(row);
+}
+
+function toggleFolder(row) {
+  // 根节点（画布 / 共享资产）始终展开，没有收起的概念
+  if (row.root || !row.children?.length) return;
+  const next = new Set(expanded.value);
+  if (next.has(row.path)) next.delete(row.path);
+  else next.add(row.path);
+  expanded.value = next;
+}
+
+async function postProperty(action, payload) {
+  try {
+    const response = await fetch(`/infinite_canvas/api/library/property/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.error) {
+      flashPropTip(data.error || "操作失败");
+      return null;
+    }
+    return data;
+  } catch {
+    flashPropTip("操作失败");
+    return null;
+  }
+}
+
+// 新建分类：parent 行决定建在哪个目录（画布目录 / 共享资产）
+async function createFolder(parentRow) {
+  const ctx = parentRow ? parentRow.ctx : activeCtx.value;
+  if (!ctx.canvas && !ctx.path) {
+    flashPropTip("先打开一个画布");
+    return;
+  }
+  const name = window.prompt("新建分类名称", "");
+  if (!name || !name.trim()) return;
+  const data = await postProperty("folder", {
+    canvas: ctx.canvas,
+    path: ctx.path,
+    name: name.trim(),
+  });
+  if (!data) return;
+  if (ctx.path) expanded.value = new Set([...expanded.value, ctx.path]);
+  pathChosen = true;
+  await loadPropertyTree();
+  flashPropTip("已新建分类");
+}
+
+async function renameFolder(row) {
+  // 画布 / 共享资产的根目录就是目录本身，改名会丢关联
+  if (row.root) return;
+  const name = window.prompt("分类名称", row.name);
+  if (!name || !name.trim() || name.trim() === row.name) return;
+  const data = await postProperty("rename", {
+    canvas: row.ctx.canvas,
+    path: row.ctx.path,
+    name: name.trim(),
+  });
+  if (!data) return;
+  // 选中的是这棵子树时，路径跟着改名
+  const parent = row.path.includes("/") ? row.path.slice(0, row.path.lastIndexOf("/")) : "";
+  const nextPath = parent ? `${parent}/${name.trim()}` : name.trim();
+  if (activePath.value === row.path || activePath.value.startsWith(`${row.path}/`)) {
+    activePath.value = activePath.value.replace(row.path, nextPath);
+    pathChosen = false;
+  }
+  await loadPropertyTree();
+}
+
+async function removeFolder(row) {
+  if (row.root) return;
+  const ok = window.confirm(`删除分类「${row.name}」？里面的收藏素材会一起删除。`);
+  if (!ok) return;
+  const data = await postProperty("remove", { canvas: row.ctx.canvas, path: row.ctx.path });
+  if (!data) return;
+  if (activePath.value === row.path || activePath.value.startsWith(`${row.path}/`)) {
+    pathChosen = false;
+  }
+  await loadPropertyTree();
+}
+
+// 收藏：把 input/output 或另一个收藏目录里的文件复制进目标分类
+async function collectInto(ctx, refs) {
+  if (!ctx || (!ctx.canvas && !ctx.path) || !refs.length) return;
+  const data = await postProperty("add", {
+    canvas: ctx.canvas,
+    path: ctx.path,
+    sources: refs,
+  });
+  if (!data) return;
+  flashPropTip(data.skipped ? `已收藏，${data.skipped} 个跳过` : "已收藏");
+  await loadPropertyTree();
+}
+
+function onFolderDragOver(row) {
+  // 画布根节点不是分类，不收素材
+  if (row.root) return;
+  dropPath.value = row.path;
+}
+
+function onFolderDragLeave(row) {
+  if (dropPath.value === row.path) dropPath.value = "";
+}
+
+// 拖到右侧收藏网格上 = 收藏到当前选中的分类
+const GRID_DROP = "__grid__";
+
+function onGridDragOver() {
+  // 根节点（画布 / 共享资产）本身不是分类，不接
+  if (!activeCtx.value.canvas && !activeCtx.value.path) return;
+  dropPath.value = GRID_DROP;
+}
+
+function onGridDragLeave(event) {
+  // 在网格内部移动（格子之间）不算离开
+  if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) {
+    return;
+  }
+  if (dropPath.value === GRID_DROP) dropPath.value = "";
+}
+
+async function onGridDrop(event) {
+  dropPath.value = "";
+  await collectInto(activeCtx.value, readDragRefs(event));
+}
+
+// 从拖拽事件里取出素材引用（下方素材和收藏素材共用同一种载荷）
+function readDragRefs(event) {
+  const raw = event.dataTransfer?.getData(FILE_ASSET_DRAG_TYPE);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return (Array.isArray(parsed) ? parsed : [parsed]).filter(
+      (ref) => ref && (ref.path || ref.filename)
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function onFolderDrop(event, row) {
+  dropPath.value = "";
+  if (row.root) return;
+  await collectInto(row.ctx, readDragRefs(event));
+}
+
+// 从收藏里拖出去：载荷带 property 标记，画布那边先复制进 input 再建节点
+function onPropertyDragStart(event, file) {
+  closePreview();
+  if (!event.dataTransfer) return;
+  event.dataTransfer.effectAllowed = "copy";
+  event.dataTransfer.setData("text/plain", file.filename);
+  event.dataTransfer.setData(
+    FILE_ASSET_DRAG_TYPE,
+    JSON.stringify([
+      {
+        type: "property",
+        canvas: file.canvas,
+        path: file.refPath,
+        filename: file.filename,
+      },
+    ])
+  );
+}
+
+// 收藏素材的右键菜单（重命名 / 删除）
+const fileMenu = ref(null);
+
+function openFileMenu(event, file) {
+  closePreview();
+  fileMenu.value = {
+    file,
+    x: Math.min(event.clientX, window.innerWidth - 130),
+    y: Math.min(event.clientY, window.innerHeight - 90),
+  };
+}
+
+async function removePropertyFile(file) {
+  fileMenu.value = null;
+  // 格子被删掉后不会再触发 mouseleave，气泡得手动收
+  closePreview();
+  if (!window.confirm(`删除「${file.filename}」？删除后无法恢复。`)) return;
+  const data = await postProperty("remove", { canvas: file.canvas, path: file.refPath });
+  if (!data) return;
+  closePreview();
+  flashPropTip("已删除");
+  await loadPropertyTree();
+}
+
+async function renamePropertyFile(file) {
+  fileMenu.value = null;
+  closePreview();
+  const dot = file.filename.lastIndexOf(".");
+  const ext = dot > 0 ? file.filename.slice(dot) : "";
+  const base = dot > 0 ? file.filename.slice(0, dot) : file.filename;
+  const name = window.prompt("重命名素材", base);
+  if (!name || !name.trim() || name.trim() === base) return;
+  // 沿用原扩展名：没有扩展名会被当成未知类型，素材就从列表里消失了
+  const data = await postProperty("rename", {
+    canvas: file.canvas,
+    path: file.refPath,
+    name: `${name.trim()}${ext}`,
+  });
+  if (!data) return;
+  flashPropTip("已重命名");
+  await loadPropertyAssets();
+}
+
+// 右键产出素材：直接收藏到左侧选中的分类（多选时整批一起收藏）
+function collectRecent(file) {
+  closePreview();
+  if (!activeCtx.value.canvas && !activeCtx.value.path) {
+    flashPropTip("先在左侧选一个分类");
+    return;
+  }
+  const key = assetKey(file);
+  const picked =
+    selectedKeys.value.has(key) && selectedKeys.value.size > 1
+      ? assets.value.filter((item) => selectedKeys.value.has(assetKey(item)))
+      : [file];
+  collectInto(
+    activeCtx.value,
+    picked.map((item) => ({
+      type: item.type || kind.value,
+      subfolder: item.subfolder || "",
+      filename: item.filename,
+    }))
+  );
+}
+
 
 // ---------------------------------------------------------------- 任务队列日志
 // 后端转发 ComfyUI 的 /history（只读、不落盘），重启 ComfyUI 后自然清空
@@ -946,8 +1638,12 @@ watch(panel, (value) => {
   stopHistoryTimer();
   closeHistorySocket();
   if (value === "prompt") loadPrompts();
-  if (value === "asset") loadAssets();
-  else closePreview();
+  if (value === "asset") {
+    // 画布可能刚切换过，进面板时重新读一次当前画布 id
+    currentCanvasId.value = readCanvasId();
+    loadAssets();
+    loadPropertyTree();
+  } else closePreview();
   // 日志面板开着时定时刷新，刚跑完的任务会自动出现
   if (value === "log") {
     loadHistory();
@@ -1132,6 +1828,8 @@ function setCategory(next) {
 }
 
 function assetKey(file) {
+  // 收藏素材没有 input/output 的概念，用「画布 + 画布内路径」当唯一键
+  if (file.property) return `property/${file.canvas}/${file.refPath}`;
   return `${file.type}/${file.subfolder}/${file.filename}`;
 }
 
@@ -1154,6 +1852,15 @@ function markThumbFailed(file) {
 // 缩略图只用于网格展示；v= 用源文件的 mtime，源图更新后能拿到新缩略图
 // size 是后端缩略图最长边档位：网格 320，悬停气泡放大展示用 640
 function thumbUrl(file, size = 320) {
+  if (file.property) {
+    const params = new URLSearchParams({
+      canvas: file.canvas || "",
+      path: file.refPath || "",
+      size: String(size),
+      v: String(file.updated || 0),
+    });
+    return `/infinite_canvas/api/library/property/thumb?${params.toString()}`;
+  }
   const params = new URLSearchParams({
     filename: file.filename,
     subfolder: file.subfolder || "",
@@ -1168,6 +1875,14 @@ function thumbUrl(file, size = 320) {
 
 // 原图地址：拖到画布、预览视频时用；v=mtime 避免同名文件被覆盖后播到旧内容
 function assetUrl(file) {
+  if (file.property) {
+    const params = new URLSearchParams({
+      canvas: file.canvas || "",
+      path: file.refPath || "",
+      v: String(file.updated || 0),
+    });
+    return `/infinite_canvas/api/library/property/file?${params.toString()}`;
+  }
   const params = new URLSearchParams({
     filename: file.filename,
     subfolder: file.subfolder || "",
@@ -1431,6 +2146,7 @@ function placePreview(width, height, ready) {
 }
 
 .library-panel {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
@@ -1442,6 +2158,11 @@ function placePreview(width, height, ready) {
   background: var(--c-surface);
   box-shadow: 0 20px 48px var(--c-shadow);
   pointer-events: auto;
+}
+
+/* 资产库改成上下布局后要更宽：左边分类树，右边素材网格 */
+.library-panel.is-wide {
+  width: min(560px, 48vw);
 }
 
 .dock-enter-from,
@@ -1874,6 +2595,306 @@ function placePreview(width, height, ready) {
   grid-template-columns: repeat(3, 1fr);
   align-content: start;
   gap: 8px;
+}
+
+/* 资产库上区：左侧分类树 + 右侧收藏素材 */
+.manage-box {
+  flex: 1 1 auto;
+  min-height: 120px;
+  display: flex;
+  flex-direction: column;
+  margin: 0 12px 10px;
+  border: 1px solid var(--c-line);
+  border-radius: 10px;
+  background: var(--c-surface-3);
+  overflow: hidden;
+}
+
+.manage-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--c-line);
+}
+
+.manage-title {
+  flex: 0 0 auto;
+  color: var(--c-text);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.manage-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--c-muted);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.manage-btn {
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--c-line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--c-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.manage-btn:hover {
+  color: var(--c-text);
+  border-color: var(--c-border-strong);
+}
+
+.manage-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+
+.manage-tree {
+  flex: 0 0 152px;
+  overflow-y: auto;
+  padding: 4px 2px;
+  border-right: 1px solid var(--c-line);
+}
+
+.tree-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding-right: 4px;
+  border-radius: 6px;
+  color: var(--c-muted);
+  font-size: 11px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.tree-row:hover {
+  background: color-mix(in srgb, var(--c-text) 6%, transparent);
+  color: var(--c-text);
+}
+
+.tree-row.is-active {
+  background: var(--c-accent-weak);
+  color: var(--c-accent-ink);
+}
+
+/* 拖素材到分类上时的落点高亮 */
+.tree-row.is-drop {
+  outline: 1px dashed var(--c-accent);
+  outline-offset: -1px;
+  background: color-mix(in srgb, var(--c-accent) 16%, transparent);
+}
+
+.tree-caret {
+  flex: 0 0 12px;
+  width: 12px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 9px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.tree-caret:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.tree-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-count {
+  flex: 0 0 auto;
+  color: var(--c-muted);
+  font-size: 10px;
+}
+
+/* 画布已删除但收藏保留的标记 */
+.tree-orphan {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--c-danger) 18%, transparent);
+  color: var(--c-danger);
+  font-size: 9px;
+  line-height: 14px;
+}
+
+/* 操作按钮浮在行尾上方，数量原地隐藏：悬停时布局不跳动 */
+.tree-tools {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: none;
+  gap: 2px;
+}
+
+.tree-row:hover .tree-tools {
+  display: flex;
+}
+
+.tree-row:hover .tree-count {
+  visibility: hidden;
+}
+
+.tree-tools button {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--c-muted);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.tree-tools button:hover {
+  background: color-mix(in srgb, var(--c-text) 12%, transparent);
+  color: var(--c-text);
+}
+
+.tree-empty {
+  margin: 8px 6px;
+  color: var(--c-muted);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.manage-grid {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 6px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(74px, 1fr));
+  align-content: start;
+  gap: 6px;
+}
+
+/* 拖素材到收藏网格上：整个网格作为落点高亮 */
+.manage-grid.is-drop {
+  outline: 1px dashed var(--c-accent);
+  outline-offset: -3px;
+  background: color-mix(in srgb, var(--c-accent) 10%, transparent);
+}
+
+/* 资产库下区：最新素材，固定 6 列 × 2 行的高度，多了在里面滚动 */
+.recent-box {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  margin: 0 12px;
+  border: 1px solid var(--c-line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.recent-box .lib-cats {
+  padding: 6px 8px 0;
+}
+
+/* 6 个方块 + 间距 + 内边距换算下来，容器高 ≈ 宽的 1/2.9 刚好两行 */
+.asset-grid.is-recent {
+  flex: 0 0 auto;
+  width: 100%;
+  aspect-ratio: 2.9 / 1;
+  padding: 8px;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 6px;
+}
+
+/* 收藏素材右上角的删除按钮：悬停才出现 */
+.asset-del {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 1;
+  display: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.62);
+  color: #f4f4f8;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.asset-cell:hover .asset-del {
+  display: grid;
+}
+
+/* 删除按钮和视频角标位置重叠，悬停时只留删除 */
+.asset-cell:hover .asset-badge {
+  display: none;
+}
+
+.asset-del:hover {
+  background: var(--c-danger);
+}
+
+/* 收藏素材右键菜单 */
+.file-menu-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+}
+
+.file-menu {
+  position: fixed;
+  min-width: 118px;
+  padding: 6px;
+  border: 1px solid var(--c-line);
+  border-radius: 10px;
+  background: var(--c-panel);
+  box-shadow: 0 10px 30px var(--c-shadow);
+  backdrop-filter: blur(10px);
+}
+
+.file-menu button {
+  display: block;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--c-text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.file-menu button:hover {
+  background: var(--c-hover);
+}
+
+.file-menu button.is-danger {
+  color: var(--c-danger);
 }
 
 .asset-cell {

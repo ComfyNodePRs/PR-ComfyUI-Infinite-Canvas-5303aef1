@@ -30,6 +30,15 @@ function rememberLast(id) {
   }
 }
 
+// 画布切换 / 列表变化时广播一下，资产库这类常驻面板要跟着换数据
+function notifyCanvasSwitched(id) {
+  window.dispatchEvent(new CustomEvent("infinite-canvas:canvas-switched", { detail: { id } }));
+}
+
+function notifyCanvasesChanged() {
+  window.dispatchEvent(new CustomEvent("infinite-canvas:canvases-changed"));
+}
+
 export function useCanvas({
   nodes,
   edges,
@@ -94,6 +103,8 @@ export function useCanvas({
     await refresh();
     await nextTick();
     applying = false;
+    notifyCanvasSwitched(canvas.id);
+    notifyCanvasesChanged();
     return canvas;
   }
 
@@ -101,6 +112,7 @@ export function useCanvas({
     if (!id) return null;
     const canvas = await request(`${API}/${encodeURIComponent(id)}`);
     await applyCanvas(canvas);
+    notifyCanvasSwitched(canvas.id);
     return canvas;
   }
 
@@ -114,6 +126,7 @@ export function useCanvas({
     });
     if (id === currentId.value) currentName.value = saved.name || next;
     await refresh();
+    notifyCanvasesChanged();
     return saved;
   }
 
@@ -145,13 +158,14 @@ export function useCanvas({
     saveTimer = setTimeout(saveNow, AUTOSAVE_DELAY);
   }
 
-  async function remove(ids) {
+  // keepAssets：是否保留画布的收藏资产（默认保留）
+  async function remove(ids, options = {}) {
     const targets = (ids || []).filter(Boolean);
     if (!targets.length) return [];
     const data = await request(`${API}/delete`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ids: targets }),
+      body: JSON.stringify({ ids: targets, keep_assets: options.keepAssets !== false }),
     });
     const removed = data.removed || [];
     if (removed.includes(currentId.value)) {
@@ -163,8 +177,10 @@ export function useCanvas({
       dirty.value = false;
       await nextTick();
       applying = false;
+      notifyCanvasSwitched("");
     }
     await refresh();
+    notifyCanvasesChanged();
     return removed;
   }
 
