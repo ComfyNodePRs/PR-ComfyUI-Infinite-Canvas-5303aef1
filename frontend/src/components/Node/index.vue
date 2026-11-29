@@ -572,113 +572,14 @@
           </div>
         </div>
         <!-- 多 LoRA 加载器：增删/启用/强度/触发词，最终写回 lora_bundle（JSON 字符串） -->
-        <div v-for="field in loraFields" :key="field.id" class="panel-lora">
-          <div class="panel-lora-head">
-            <span class="panel-lora-title" :title="`#${field.nodeId} ${field.key}`">
-              {{ field.label }}
-            </span>
-            <button class="panel-lora-add" type="button" @click.stop="addLora(field)">
-              + 添加 LoRA
-            </button>
-          </div>
-
-          <div v-if="!loraRows(field).length" class="panel-lora-empty">
-            {{
-              loraBroken(field)
-                ? "原 lora_bundle 不是合法 JSON，添加后会覆盖"
-                : "还没有 LoRA，点右上角添加"
-            }}
-          </div>
-
-          <div
-            v-for="(row, i) in loraRows(field)"
-            :key="`${field.id}:${i}`"
-            class="panel-lora-row"
-            :class="{ 'is-off': !row.enabled }"
-          >
-            <label
-              class="panel-switch"
-              :class="{ 'is-on': row.enabled }"
-              :title="row.enabled ? '已启用' : '已禁用'"
-            >
-              <input
-                type="checkbox"
-                :checked="row.enabled"
-                @change="updateLora(field, i, { enabled: $event.target.checked })"
-                @keydown.stop
-              />
-              <span class="switch-track"><span class="switch-thumb" /></span>
-            </label>
-
-            <select
-              class="panel-select panel-lora-pick"
-              :value="row.lora"
-              @change="updateLora(field, i, { lora: $event.target.value })"
-              @keydown.stop
-            >
-              <option v-if="!row.lora" value="" disabled>选择 LoRA</option>
-              <option v-for="name in loraOptions(row)" :key="name" :value="name">
-                {{ name }}
-              </option>
-            </select>
-
-            <input
-              class="panel-input panel-lora-num"
-              type="number"
-              step="0.05"
-              :value="row.strength"
-              title="模型强度"
-              @input="updateStrength(field, i, $event.target.value)"
-              @keydown.stop
-            />
-            <button
-              class="panel-lora-clip"
-              :class="{ 'is-on': loraClipOpen[`${field.id}:${i}`] }"
-              type="button"
-              title="单独调整 CLIP 强度"
-              @click.stop="toggleClip(field, i)"
-            >
-              CLIP
-            </button>
-            <input
-              v-if="loraClipOpen[`${field.id}:${i}`]"
-              class="panel-input panel-lora-num"
-              type="number"
-              step="0.05"
-              :value="row.strengthClip"
-              title="CLIP 强度"
-              @input="updateLora(field, i, { strengthClip: Number($event.target.value) || 0 })"
-              @keydown.stop
-            />
-
-            <input
-              class="panel-input panel-lora-words"
-              type="text"
-              :value="row.triggerWords"
-              placeholder="触发词"
-              spellcheck="false"
-              @input="updateLora(field, i, { triggerWords: $event.target.value })"
-              @keydown.stop
-            />
-
-            <button
-              class="panel-lora-remove"
-              type="button"
-              title="删除这条 LoRA"
-              @click.stop="removeLora(field, i)"
-            >
-              <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true">
-                <path
-                  d="M6 6l12 12M18 6L6 18"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </button>
-          </div>
-        </div>
+        <LoraEditor
+          v-for="field in loraFields"
+          :key="field.id"
+          :label="field.label"
+          :hint="`#${field.nodeId} ${field.key}`"
+          :value="valueOf(field)"
+          @update="setValue(field, $event)"
+        />
 
         <!-- 边界框：固定放在所有参数与 LoRA 之后 -->
         <div v-for="field in bboxFields" :key="field.id" class="panel-bbox">
@@ -801,6 +702,7 @@ import NodeActions from "./NodeActions.vue";
 import NodeTitle from "./NodeTitle.vue";
 import VideoPlayer from "./VideoPlayer.vue";
 import BboxEditor from "./editors/BboxEditor.vue";
+import LoraEditor from "./editors/LoraEditor.vue";
 import { resolutionSize } from "../../utils/bbox.js";
 import { useLibrary } from "../../composables/useLibrary.js";
 
@@ -1682,131 +1584,6 @@ const editableFields = computed(() =>
 );
 const loraFields = computed(() => fields.value.filter((field) => field.type === "lora"));
 const bboxFields = computed(() => fields.value.filter((field) => field.type === "bbox"));
-
-// ------------------------------------------------------------ 多 LoRA 加载器
-// 值是 ND Super LoRA Loader 的 lora_bundle：JSON 字符串数组
-const loras = ref([]);
-let lorasLoading = false;
-
-async function loadLoras() {
-  if (loras.value.length || lorasLoading) return;
-  lorasLoading = true;
-  try {
-    const response = await fetch("/infinite_canvas/api/loras");
-    const data = await response.json();
-    loras.value = Array.isArray(data?.loras) ? data.loras : [];
-  } catch {
-    loras.value = [];
-  } finally {
-    lorasLoading = false;
-  }
-}
-
-// 兼容后端读取的别名字段（on / strengthTwo / triggerWord），输出时统一成标准字段
-function normalizeLora(item) {
-  const strength = Number(item.strength);
-  const clip = Number(item.strengthClip ?? item.strengthTwo);
-  const model = Number.isFinite(strength) ? strength : 1;
-  return {
-    ...item,
-    lora: String(item.lora || ""),
-    enabled: item.enabled !== undefined ? !!item.enabled : !!item.on,
-    strength: model,
-    strengthClip: Number.isFinite(clip) ? clip : model,
-    triggerWords: String(item.triggerWords ?? item.triggerWord ?? ""),
-    tag: item.tag || "General",
-    autoFetched: !!item.autoFetched,
-  };
-}
-
-function loraRows(field) {
-  const raw = valueOf(field);
-  if (Array.isArray(raw)) return raw.map(normalizeLora);
-  if (typeof raw !== "string" || !raw.trim()) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? parsed.filter((item) => item && typeof item === "object").map(normalizeLora)
-      : [];
-  } catch {
-    return [];
-  }
-}
-
-// 原配置不是合法 JSON 时给个提示，避免用户以为只是没配 LoRA
-function loraBroken(field) {
-  const raw = valueOf(field);
-  if (typeof raw !== "string" || !raw.trim()) return false;
-  try {
-    return !Array.isArray(JSON.parse(raw));
-  } catch {
-    return true;
-  }
-}
-
-function writeLoraRows(field, rows) {
-  setValue(field, JSON.stringify(rows));
-}
-
-// 每行强度默认联动：改模型强度时同步 CLIP；点 CLIP 按钮后才拆开
-const loraClipOpen = reactive({});
-const clipKey = (field, index) => `${field.id}:${index}`;
-
-function addLora(field) {
-  const rows = loraRows(field);
-  rows.push({
-    lora: "",
-    enabled: true,
-    strength: 1,
-    strengthClip: 1,
-    triggerWords: "",
-    tag: "General",
-    autoFetched: false,
-  });
-  writeLoraRows(field, rows);
-  loadLoras();
-}
-
-function updateLora(field, index, patch) {
-  const rows = loraRows(field);
-  if (!rows[index]) return;
-  rows[index] = { ...rows[index], ...patch };
-  writeLoraRows(field, rows);
-}
-
-function updateStrength(field, index, raw) {
-  const value = Number(raw);
-  const strength = Number.isFinite(value) ? value : 0;
-  const patch = { strength };
-  if (!loraClipOpen[clipKey(field, index)]) patch.strengthClip = strength;
-  updateLora(field, index, patch);
-}
-
-function toggleClip(field, index) {
-  const key = clipKey(field, index);
-  loraClipOpen[key] = !loraClipOpen[key];
-}
-
-function removeLora(field, index) {
-  writeLoraRows(
-    field,
-    loraRows(field).filter((_, i) => i !== index)
-  );
-}
-
-// 下拉里始终保留当前值：文件被删掉时也能看到原来的选择
-function loraOptions(row) {
-  if (row.lora && !loras.value.includes(row.lora)) return [row.lora, ...loras.value];
-  return loras.value;
-}
-
-watch(
-  () => panelOpen.value && loraFields.value.length > 0,
-  (need) => {
-    if (need) loadLoras();
-  },
-  { immediate: true }
-);
 
 // 提示词框常驻：取第一个文本类字段作为提示词；工作流没暴露文本字段时只作占位输入
 const promptField = computed(

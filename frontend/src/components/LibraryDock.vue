@@ -359,7 +359,17 @@
             </div>
           </section>
 
-          <!-- 下：最近产出（output 目录，只取最新 10 条） -->
+          <!-- 上下两区的分隔条：拖动调整高度 -->
+          <div
+            class="manage-split"
+            :class="{ 'is-dragging': splitting }"
+            title="拖动调整两区高度"
+            @pointerdown.prevent="startSplit"
+          >
+            <span class="manage-split-grip"></span>
+          </div>
+
+          <!-- 下：最近产出（output 目录，滚到底继续加载） -->
           <section class="recent-box">
             <div class="manage-head">
               <span class="manage-title">最新素材</span>
@@ -391,6 +401,7 @@
             <div
               ref="gridEl"
               class="asset-grid is-recent"
+              :style="recentGridStyle"
               @scroll="onGridScroll"
               @wheel="closePreview"
             >
@@ -891,6 +902,68 @@ const exhausted = ref(false);
 const gridEl = ref(null);
 const hasMore = computed(() => !exhausted.value && assets.value.length < total.value);
 
+// ---------------------------------------------------------------- 上下两区高度
+// 拖动分隔条调整「收藏资产」和「最新素材」的高度，结果记在浏览器里
+const SPLIT_KEY = "infinite-canvas:asset-split";
+const MIN_RECENT_H = 96;
+// 0 表示用默认的两行网格高度
+const recentHeight = ref(0);
+const splitting = ref(false);
+const recentGridStyle = computed(() =>
+  recentHeight.value ? { height: `${recentHeight.value}px`, aspectRatio: "auto" } : {}
+);
+
+function readSplit() {
+  try {
+    const saved = Number(localStorage.getItem(SPLIT_KEY));
+    if (Number.isFinite(saved) && saved >= MIN_RECENT_H) recentHeight.value = Math.round(saved);
+  } catch {
+    /* 隐私模式下忽略 */
+  }
+}
+
+function saveSplit() {
+  try {
+    localStorage.setItem(SPLIT_KEY, String(recentHeight.value || 0));
+  } catch {
+    /* 隐私模式下忽略 */
+  }
+}
+
+// 下方最多占到面板底部留出上方 250px，避免把收藏区压没
+function maxRecentHeight() {
+  const panel = gridEl.value?.closest(".library-panel");
+  const height = panel?.getBoundingClientRect().height || 500;
+  return Math.max(MIN_RECENT_H, height - 250);
+}
+
+function startSplit(event) {
+  const grid = gridEl.value;
+  if (!grid) return;
+  splitting.value = true;
+  const startY = event.clientY;
+  const startH = grid.getBoundingClientRect().height;
+  document.body.style.cursor = "row-resize";
+  document.body.style.userSelect = "none";
+
+  const onMove = (moveEvent) => {
+    const next = Math.round(startH - (moveEvent.clientY - startY));
+    recentHeight.value = Math.min(Math.max(next, MIN_RECENT_H), maxRecentHeight());
+  };
+  const onUp = () => {
+    splitting.value = false;
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    saveSplit();
+  };
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+}
+
+readSplit();
+
 function openAllAssets() {
   closePreview();
   openDialog("assets");
@@ -1293,7 +1366,42 @@ function onGridDragLeave(event) {
 
 async function onGridDrop(event) {
   dropPath.value = "";
+  // 从资源管理器 / 其他软件拖进来的文件，直接上传到当前选中的分类
+  const files = dragFiles(event);
+  if (files.length) {
+    await uploadInto(activeCtx.value, files);
+    return;
+  }
   await collectInto(activeCtx.value, readDragRefs(event));
+}
+
+// 外部拖入的文件（内部拖拽走数据载荷，没有真实文件）
+function dragFiles(event) {
+  return Array.from(event.dataTransfer?.files || []);
+}
+
+async function uploadInto(ctx, files) {
+  if (!ctx || (!ctx.canvas && !ctx.path) || !files.length) return;
+  const form = new FormData();
+  form.append("canvas", ctx.canvas || "");
+  form.append("path", ctx.path || "");
+  for (const file of files) form.append("files", file, file.name);
+  try {
+    const response = await fetch("/infinite_canvas/api/library/property/upload", {
+      method: "POST",
+      body: form,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      flashPropTip(data.error || "收藏失败");
+      return;
+    }
+    const saved = data.saved?.length || 0;
+    flashPropTip(saved ? `已收藏 ${saved} 个素材` : "没有可收藏的素材");
+    await loadPropertyTree();
+  } catch {
+    flashPropTip("收藏失败");
+  }
 }
 
 // 从拖拽事件里取出素材引用（下方素材和收藏素材共用同一种载荷）
@@ -1313,6 +1421,11 @@ function readDragRefs(event) {
 async function onFolderDrop(event, row) {
   dropPath.value = "";
   if (row.root) return;
+  const files = dragFiles(event);
+  if (files.length) {
+    await uploadInto(row.ctx, files);
+    return;
+  }
   await collectInto(row.ctx, readDragRefs(event));
 }
 
@@ -2603,11 +2716,36 @@ function placePreview(width, height, ready) {
   min-height: 120px;
   display: flex;
   flex-direction: column;
-  margin: 0 12px 10px;
+  margin: 0 12px;
   border: 1px solid var(--c-line);
   border-radius: 10px;
   background: var(--c-surface-3);
   overflow: hidden;
+}
+
+/* 上下两区之间的拖拽分隔条：细横线 + 中间一小段抓手 */
+.manage-split {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  height: 14px;
+  margin: 0 12px;
+  cursor: row-resize;
+  touch-action: none;
+}
+
+.manage-split-grip {
+  width: 34px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--c-line);
+  transition: background 0.15s ease, width 0.15s ease;
+}
+
+.manage-split:hover .manage-split-grip,
+.manage-split.is-dragging .manage-split-grip {
+  width: 52px;
+  background: var(--c-accent);
 }
 
 .manage-head {

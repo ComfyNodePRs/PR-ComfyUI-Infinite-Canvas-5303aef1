@@ -271,7 +271,7 @@
           :placeholder="shot.workflow ? '请输入提示词内容' : '请选择工作流'"
           :readonly="!shot.workflow"
           spellcheck="false"
-          @input="setShotPrompt(shot, $event.target.value)"
+          @input="onShotPromptInput(shot, $event)"
           @keydown.stop
         />
 
@@ -416,6 +416,44 @@
             />
           </div>
         </div>
+
+        <!-- 多 LoRA：和普通节点面板一致，写回该任务的 lora_bundle -->
+        <LoraEditor
+          v-for="field in shotLoraFields(shot)"
+          :key="`lora-${shot.id}-${field.id}`"
+          class="nodrag"
+          :label="field.label"
+          :hint="`#${field.nodeId} ${field.key}`"
+          :value="shotValue(shot, field)"
+          @update="setShotValue(shot, field, $event)"
+        />
+
+        <!-- 边界框：尺寸跟随该任务的分辨率参数，背景跟随分镜素材 -->
+        <div
+          v-for="field in shotBboxFields(shot)"
+          :key="`bbox-${shot.id}-${field.id}`"
+          class="pp-bbox nodrag"
+        >
+          <div class="pp-bbox-head">
+            <span class="pp-field-label" :title="`#${field.nodeId} ${field.key}`">
+              {{ field.label }}
+            </span>
+            <span class="pp-bbox-meta">
+              <span class="pp-bbox-size">
+                {{ shotBboxSize(shot, field).width }} × {{ shotBboxSize(shot, field).height }}
+              </span>
+              <span>{{ shotBboxValue(shot, field).__value__.length }} 个框</span>
+            </span>
+          </div>
+          <BboxEditor
+            :value="shotBboxValue(shot, field)"
+            :width="shotBboxSize(shot, field).width"
+            :height="shotBboxSize(shot, field).height"
+            :background-url="shotBboxBackground(shot, field)"
+            hide-head
+            @update="setShotValue(shot, field, { __value__: $event })"
+          />
+        </div>
       </div>
     </section>
 
@@ -489,7 +527,10 @@
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { Handle, Position, useVueFlow } from "@vue-flow/core";
 import NodeTitle from "./NodeTitle.vue";
-import { FILE_ASSET_DRAG_TYPE } from "../../composables/useLibrary.js";
+import BboxEditor from "./editors/BboxEditor.vue";
+import LoraEditor from "./editors/LoraEditor.vue";
+import { FILE_ASSET_DRAG_TYPE, useLibrary } from "../../composables/useLibrary.js";
+import { resolutionSize } from "../../utils/bbox.js";
 
 const props = defineProps({
   id: { type: String, required: true },
@@ -499,6 +540,8 @@ const props = defineProps({
 
 const graph = inject("canvasGraph");
 const flow = useVueFlow("demo");
+// @ / 触发：打开资产库 / 提示词面板，和普通节点的提示词框一致
+const { open: openLibrary } = useLibrary();
 
 function renameNode(name) {
   graph?.renameNode?.(props.id, name);
@@ -717,6 +760,25 @@ function setShotPrompt(shot, value) {
   updateShot(shot.id, { prompt: value });
 }
 
+// 和普通节点一致：输入 @ 唤起资产面板、/ 唤起提示词面板，触发字符本身不留
+function onShotPromptInput(shot, event) {
+  const el = event.target;
+  const trigger = event.data || "";
+  if (trigger === "@" || trigger === "/") {
+    const caret = el.selectionStart ?? el.value.length;
+    const text = el.value.slice(0, caret - 1) + el.value.slice(caret);
+    setShotPrompt(shot, text);
+    nextTick(() => {
+      el.value = text;
+      const pos = caret - 1;
+      el.setSelectionRange(pos, pos);
+    });
+    openLibrary(trigger === "@" ? "asset" : "prompt");
+    return;
+  }
+  setShotPrompt(shot, el.value);
+}
+
 function removeShotMedia(shot, index) {
   // 素材卡片被删掉后不会触发 mouseleave，先手动收起预览气泡
   closePreview();
@@ -780,15 +842,18 @@ function promptFieldOf(shot) {
   );
 }
 
-// 素材字段不显示（素材来自分镜素材）；其余参数和普通节点面板一致，
-// 按「开关 → 下拉 → 其他 → 随机」排序，随机的种子也可以用骰子固定
+// 素材字段不显示（素材来自分镜素材）；LoRA / 边界框有专门的编辑器，也不走通用控件，
+// 其余参数和普通节点面板一致，按「开关 → 下拉 → 其他 → 随机」排序
 const FIELD_RANK = { switch: 0, select: 1, random: 3 };
 function shotFields(shot) {
   const promptId = promptFieldOf(shot)?.id;
   return (fieldsByWorkflow.value[shot.workflow] || [])
     .filter(
       (field) =>
-        !MEDIA_TYPES.has(field.type) && field.type !== "lora" && field.id !== promptId
+        !MEDIA_TYPES.has(field.type) &&
+        field.type !== "lora" &&
+        field.type !== "bbox" &&
+        field.id !== promptId
     )
     .slice()
     .sort((a, b) => (FIELD_RANK[a.type] ?? 2) - (FIELD_RANK[b.type] ?? 2));
@@ -815,6 +880,65 @@ function setShotValue(shot, field, value) {
 function toNumber(raw) {
   const num = Number(raw);
   return Number.isFinite(num) ? num : raw;
+}
+
+// LoRA / 边界框和普通节点面板一致：LoRA 写 lora_bundle 字符串，边界框写 editor_state
+function shotLoraFields(shot) {
+  return (fieldsByWorkflow.value[shot.workflow] || []).filter((field) => field.type === "lora");
+}
+
+function shotBboxFields(shot) {
+  return (fieldsByWorkflow.value[shot.workflow] || []).filter((field) => field.type === "bbox");
+}
+
+function shotBboxValue(shot, field) {
+  const value = shotValue(shot, field);
+  if (value && typeof value === "object" && Array.isArray(value.__value__)) return value;
+  return { __value__: [] };
+}
+
+// 尺寸跟随该任务的分辨率参数（比例 × 百万像素，按 multiple 对齐）
+function shotBboxSize(shot, field) {
+  const size = field.size || {};
+  const fallback = {
+    width: Number(size.width) || 1024,
+    height: Number(size.height) || 1024,
+  };
+  if (!size.nodeId) return fallback;
+  const pick = (key) =>
+    (fieldsByWorkflow.value[shot.workflow] || []).find(
+      (item) => String(item.nodeId) === String(size.nodeId) && item.key === key
+    );
+  const ratioField = pick("aspect_ratio");
+  const megapixelField = pick("megapixels");
+  const multipleField = pick("multiple");
+  const computed = resolutionSize(
+    ratioField ? String(shotValue(shot, ratioField)) : size.aspectRatio,
+    Number(megapixelField ? shotValue(shot, megapixelField) : size.megapixels ?? 1),
+    Number(multipleField ? shotValue(shot, multipleField) : size.multiple ?? 8)
+  );
+  return computed || fallback;
+}
+
+// 背景图取分镜素材里的图片，配置里指定了序号就按序号挑
+function shotBboxBackground(shot, field) {
+  const pool = (shot.media || []).filter(
+    (item) => item.kind === "image" && (item.url || item.thumbUrl)
+  );
+  if (!pool.length) return "";
+  let rank = 0;
+  const background = field.background;
+  if (background) {
+    const imageField = (fieldsByWorkflow.value[shot.workflow] || []).find(
+      (item) =>
+        item.type === "image" &&
+        String(item.nodeId) === String(background.nodeId) &&
+        item.key === background.key
+    );
+    if (imageField && Number.isInteger(imageField.mediaIndex)) rank = imageField.mediaIndex;
+  }
+  const item = pool[Math.min(rank, pool.length - 1)];
+  return item.url || item.thumbUrl;
 }
 
 // ---------------------------------------------------------------- 滑块 / 随机种子
@@ -2149,6 +2273,38 @@ html[data-theme="light"] .pp-node {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* 边界框：和普通节点面板一样的方块，标题与尺寸 / 数量排一行 */
+.pp-bbox {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--c-line);
+  border-radius: 10px;
+  background: var(--c-input-bg);
+}
+
+.pp-bbox-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pp-bbox-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--c-muted);
+  font-size: 10px;
+}
+
+.pp-bbox-size {
+  color: var(--c-text);
+  font-variant-numeric: tabular-nums;
 }
 
 .pp-add {

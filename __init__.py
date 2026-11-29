@@ -2360,6 +2360,67 @@ def register_routes(app):
             }
         )
 
+    async def property_upload(request):
+        """外部文件（从资源管理器 / 其他软件拖进来的）直接存进目标分类"""
+        try:
+            reader = await request.multipart()
+        except Exception:
+            return web.json_response({"error": "请求格式不正确"}, status=400)
+
+        canvas_id = ""
+        relative = ""
+        folder = None
+        saved = []
+        skipped = 0
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "canvas":
+                canvas_id = (await part.text()).strip()
+                continue
+            if part.name == "path":
+                relative = (await part.text()).strip()
+                continue
+            if not part.filename:
+                continue
+            # 分类路径按已读到的 canvas/path 惰性解析：表单字段排在文件前面
+            if folder is None:
+                folder = _property_path(canvas_id, relative)
+                if not folder:
+                    return web.json_response({"error": "分类路径不合法"}, status=400)
+                try:
+                    os.makedirs(folder, exist_ok=True)
+                except OSError as exc:
+                    return web.json_response({"error": f"创建分类失败: {exc}"}, status=500)
+            name = _safe_child_name(part.filename)
+            if not name:
+                skipped += 1
+                while await part.read_chunk():
+                    pass
+                continue
+            dest = _unique_target(folder, name)
+            try:
+                with open(dest, "wb") as handle:
+                    while True:
+                        chunk = await part.read_chunk()
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+            except OSError as exc:
+                print(f"[Infinite-Canvas] 上传收藏素材失败 {dest}: {exc}")
+                skipped += 1
+                continue
+            saved.append(os.path.basename(dest))
+        return web.json_response(
+            {
+                "files": _property_items(canvas_id, relative),
+                "tree": _property_tree(_property_canvas_dir(canvas_id)),
+                "saved": saved,
+                "skipped": skipped,
+            }
+        )
+
     async def property_folder(request):
         """新建分类：path 是父分类（空串为根）"""
         try:
@@ -3115,6 +3176,7 @@ def register_routes(app):
             web.get(f"{API_PREFIX}/library/property/thumb", property_thumb),
             web.get(f"{API_PREFIX}/library/property/file", property_file),
             web.post(f"{API_PREFIX}/library/property/add", property_add),
+            web.post(f"{API_PREFIX}/library/property/upload", property_upload),
             web.post(f"{API_PREFIX}/library/property/folder", property_folder),
             web.post(f"{API_PREFIX}/library/property/rename", property_rename),
             web.post(f"{API_PREFIX}/library/property/remove", property_remove),
